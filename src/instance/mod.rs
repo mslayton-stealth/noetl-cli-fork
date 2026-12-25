@@ -17,6 +17,11 @@
 //! control plane is down; and a task handed over again under a new claim is never run a
 //! second time in this process: the held task answers to the new claim, or the kept outcome
 //! of the finished one is sent again ([`take_in`]).
+//!
+//! A task the control plane has ended while it waited behind another one (expired at its
+//! deadline, failed when the instance was revoked) is not run at all: before a task's first
+//! step `serve` renews its lease once more, and a task whose claim is not renewed is not
+//! started ([`may_start`]). A run that has started is not stopped.
 
 // The mirror keeps the server's verify path so its tests can check what this side signs.
 #[allow(dead_code)]
@@ -604,6 +609,9 @@ const RENEW_TICK: Duration = Duration::from_millis(500);
 const KEEP_FINISHED: usize = 256;
 /// Seconds between tries to deliver a result the control plane has not taken; the last repeats.
 const DELIVERY_WAITS: [u64; 4] = [2, 5, 10, 15];
+/// How long the run loop waits for the control plane's answer about a claim before it starts
+/// the task.
+const START_LOOK: Duration = Duration::from_secs(10);
 
 /// How often to renew a lease of `lease_ms`: a third of it, so two renewals may fail before
 /// it lapses.
@@ -625,6 +633,40 @@ struct Held {
     renew_at: Option<tokio::time::Instant>,
     /// Renewals that failed in a row.
     failed: u32,
+    /// The run of the task has started here, or is over. A task that has not started is not
+    /// run once the control plane refuses to renew its claim ([`may_start`]); one that has
+    /// started runs on, because a run cannot be stopped.
+    started: bool,
+    /// The control plane's answer to a renewal of this claim that it refused.
+    gone: Option<String>,
+}
+
+/// What the control plane said when it was asked to renew a claim before the task's start.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    /// The claim is current, and its lease has time left.
+    Renewed,
+    /// It refused the claim ([`refuses_the_claim`]), or the task's deadline has passed there:
+    /// why.
+    Refused(String),
+    /// Nothing that says either: no connection, no answer in time, or an answer that is not
+    /// about the claim (a 5xx, another refusal of the gate, an older control plane without the
+    /// route).
+    Unknown,
+}
+
+/// Does this answer to a renewal say that the claim will not be renewed again: the claim is
+/// stale or the task has ended (202 with `renewed: false`), the instance is no longer trusted
+/// (403 with the control plane's error), or the task is unknown (404 with its error)? Any
+/// other answer says nothing about the claim, and no task is held back for it: a 400, 401,
+/// 409 or 429 and a 5xx (the renewer tries again), and the bare 404 of an older control
+/// plane without the route (the renewer then ends all renewals).
+fn refuses_the_claim(status: u16, body: &Value) -> bool {
+    match status {
+        202 => body["renewed"] == false,
+        403 | 404 => !body["error"].is_null(),
+        _ => false,
+    }
 }
 
 /// What a task the control plane handed over is to this process.
@@ -653,12 +695,17 @@ impl Claims {
     fn take_in(&mut self, task: &Value, now: tokio::time::Instant) -> Intake {
         let task_id = task["task_id"].as_str().unwrap_or_default();
         let every = renew_every(task["lease_ms"].as_u64());
+        // Handed over again, a task keeps whether its run has started; what the control plane
+        // said about its old claim does not hold for the new one.
+        let started = self.held.get(task_id).is_some_and(|h| h.started) || self.finished.contains_key(task_id);
         let held = Held {
             claim_id: task["claim_id"].as_str().unwrap_or_default().to_string(),
             deadline_ms: task["deadline_ms"].as_i64().unwrap_or(i64::MAX),
             every,
             renew_at: Some(now + every),
             failed: 0,
+            started,
+            gone: None,
         };
         if self.held.insert(task_id.to_string(), held).is_some() {
             Intake::Reclaimed
@@ -704,10 +751,83 @@ impl Claims {
         })
     }
 
-    /// The control plane said the claim is gone: stop renewing it. False when the task is no
-    /// longer held or answers to a newer claim (then there is nothing to stop).
-    fn stop_renewing(&mut self, task_id: &str, claim_id: &str) -> bool {
-        self.current(task_id, claim_id).map(|h| h.renew_at = None).is_some()
+    /// The control plane refused to renew the claim, with the answer `why`: stop renewing it
+    /// and keep the answer. `Some(started)`: whether the task's run has started here (if not,
+    /// it will not be run under this claim: [`Claims::claim_to_ask`], [`Claims::asked`]). `None`
+    /// when the task is no longer held or answers to a newer claim (then there is nothing to
+    /// stop).
+    fn stop_renewing(&mut self, task_id: &str, claim_id: &str, why: String) -> Option<bool> {
+        self.current(task_id, claim_id).map(|h| {
+            h.renew_at = None;
+            h.gone = Some(why);
+            h.started
+        })
+    }
+
+    /// A task's turn has come: the claim to ask the control plane about before its first
+    /// step. `Err(why)`: do not run it, and its claim is let go, because the control plane
+    /// already refused to renew this claim while the task waited in the line.
+    fn claim_to_ask(&mut self, task_id: &str) -> std::result::Result<String, String> {
+        match self.held.get(task_id) {
+            None => Err("it is not held here".into()),
+            Some(Held { gone: Some(why), .. }) => {
+                let why = format!("its claim was not renewed while it waited: {why}");
+                self.held.remove(task_id);
+                Err(why)
+            }
+            Some(h) => Ok(h.claim_id.clone()),
+        }
+    }
+
+    /// The control plane's `answer` about `claim_id`, the claim [`Claims::claim_to_ask`] named.
+    /// `Ok`: run the task; its claim is marked started. `Err(why)`: do not run it; its claim
+    /// is let go. The control plane set the deadline, so its clock says whether it has
+    /// passed; this host's clock (`now_ms`) is used only when it could not be asked.
+    fn asked(
+        &mut self,
+        task_id: &str,
+        claim_id: &str,
+        answer: Answer,
+        now: tokio::time::Instant,
+        now_ms: i64,
+    ) -> std::result::Result<(), String> {
+        let Some(h) = self.held.get_mut(task_id) else {
+            return Err("it is not held here".into());
+        };
+        let refused = if let Some(why) = h.gone.take() {
+            // The renewer was refused while the control plane was asked. What is kept here is
+            // always about the claim the task answers to now, and a refused claim does not
+            // come back: that answer stands whatever this one says.
+            Some(format!("its claim was not renewed while it waited: {why}"))
+        } else if h.claim_id != claim_id {
+            // Handed over again while the control plane was asked: the answer is about an
+            // older claim, and the task is live under its new one.
+            None
+        } else {
+            match answer {
+                Answer::Refused(why) => Some(why),
+                Answer::Renewed => {
+                    h.renew_at = Some(now + h.every);
+                    h.failed = 0;
+                    None
+                }
+                Answer::Unknown if now_ms >= h.deadline_ms => {
+                    Some("the control plane could not be asked, and its deadline has passed".to_string())
+                }
+                // As it was before there was a look: the task runs.
+                Answer::Unknown => None,
+            }
+        };
+        match refused {
+            Some(why) => {
+                self.held.remove(task_id);
+                Err(why)
+            }
+            None => {
+                h.started = true;
+                Ok(())
+            }
+        }
     }
 
     /// A run ended: keep its outcome, and forget the oldest past [`KEEP_FINISHED`].
@@ -768,8 +888,10 @@ fn take_in(client: &Arc<Client>, claims: &Arc<Mutex<Claims>>, task: &Value) -> b
 
 /// Renew the lease of every claim this instance holds, each at a third of the lease the
 /// control plane named. A run cannot be stopped from here (`run_task` is synchronous), so a
-/// claim the control plane calls gone is only logged and no longer renewed. Returns when the
-/// control plane has no renewal route (an older server): leases then lapse as they did.
+/// claim the control plane refuses ([`refuses_the_claim`]) is logged and no longer renewed; its
+/// answer is kept, and a task that has not started is then not run ([`may_start`]). Any other
+/// failure is tried again. Returns when the control plane has no renewal route (an older
+/// server): leases then lapse as they did.
 async fn renew_forever(client: Arc<Client>, claims: Arc<Mutex<Claims>>) {
     loop {
         tokio::time::sleep(RENEW_TICK).await;
@@ -787,9 +909,13 @@ async fn renew_forever(client: Arc<Client>, claims: Arc<Mutex<Claims>>) {
                     eprintln!("the control plane has no lease renewal (an older server): leases are not renewed");
                     return;
                 }
-                Ok((s, v)) if s < 500 => {
-                    if locked(&claims).stop_renewing(&task_id, &claim_id) {
-                        eprintln!("task {task_id:?} lease not renewed: HTTP {s} {v}; this claim is gone and is no longer renewed (a run in progress cannot be stopped)");
+                Ok((s, v)) if refuses_the_claim(s, &v) => {
+                    let why = format!("HTTP {s} {v}");
+                    let stopped = locked(&claims).stop_renewing(&task_id, &claim_id, why.clone());
+                    match stopped {
+                        Some(true) => eprintln!("task {task_id:?} lease not renewed: {why}; this claim is gone and is no longer renewed (a run in progress cannot be stopped)"),
+                        Some(false) => eprintln!("task {task_id:?} lease not renewed: {why}; this claim is gone and is no longer renewed (the task has not started here and will not be run under this claim)"),
+                        None => {}
                     }
                 }
                 failed => {
@@ -805,6 +931,39 @@ async fn renew_forever(client: Arc<Client>, claims: Arc<Mutex<Claims>>) {
             }
         }
     }
+}
+
+/// Ask the control plane about a task's claim when its turn has come, before its first step,
+/// by renewing its lease once. `Ok`: run it. `Err(why)`: do not run it; its claim is let go
+/// and nothing is posted for it (an ended task takes no result, and a task whose claim was
+/// only stale is handed over again when the control plane sees its lease lapse).
+///
+/// A task can wait in the line behind another one for longer than its deadline, and the
+/// control plane can end it meanwhile (expired at its deadline, or failed when the instance
+/// is revoked): its submitter has then been told that it is over, so it must not run. When
+/// the control plane cannot be asked (no connection, no answer within [`START_LOOK`]) or its
+/// answer is not about the claim (a 5xx, another refusal of the gate, an older server without
+/// the route), the task runs as it did before there was a look, unless its deadline has
+/// passed by this host's clock.
+async fn may_start(client: &Client, claims: &Mutex<Claims>, task_id: &str) -> std::result::Result<(), String> {
+    let claim_id = locked(claims).claim_to_ask(task_id)?;
+    let body = json!({"task_id": task_id, "claim_id": claim_id});
+    let call = client.call("/api/instances/tasks/renew", "task.renew", body);
+    let answer = match tokio::time::timeout(START_LOOK, call).await {
+        Ok(Ok((s, v))) if (200..300).contains(&s) && v["renewed"] == true => {
+            // A lease is never renewed past the deadline: no time left says it has passed there.
+            if v["lease_ms"].as_u64() == Some(0) {
+                Answer::Refused(format!("its deadline has passed at the control plane: HTTP {s} {v}"))
+            } else {
+                Answer::Renewed
+            }
+        }
+        Ok(Ok((s, v))) if refuses_the_claim(s, &v) => {
+            Answer::Refused(format!("the control plane did not renew its claim: HTTP {s} {v}"))
+        }
+        _ => Answer::Unknown,
+    };
+    locked(claims).asked(task_id, &claim_id, answer, tokio::time::Instant::now(), now_ms())
 }
 
 /// Post a finished task's kept outcome until the control plane takes it (2xx), refuses it for
@@ -1066,6 +1225,12 @@ pub async fn run(cmd: InstanceCommand) -> Result<()> {
                 };
                 {
                     let task_id = task["task_id"].clone();
+                    // It may have waited behind another task, and the control plane may have
+                    // ended it meanwhile: then it is not run, and not counted as handled.
+                    if let Err(why) = may_start(&client, &claims, task_id.as_str().unwrap_or_default()).await {
+                        eprintln!("task {task_id} not run: {why}");
+                        continue;
+                    }
                     eprintln!("task {task_id} from {}: {}", task["from"], task["playbook"]["path"]);
                     let (dir, offer, t) = (playbook_dir.clone(), caps.offer.clone(), task.clone());
                     let outcome = tokio::task::block_in_place(|| run_task(&t, &dir, &offer));
@@ -1268,8 +1433,16 @@ mod tests {
         assert_eq!(c.due(t0 + secs(22)), first);
         assert_eq!((c.renewed("rt-1", "claim-1"), c.renewed("rt-1", "claim-1")), (1, 0));
         // A claim the control plane calls gone is no longer renewed; its task stays held.
-        assert!(!c.stop_renewing("rt-1", "claim-0"), "not the task's claim");
-        assert!(c.stop_renewing("rt-1", "claim-1"));
+        assert_eq!(
+            c.stop_renewing("rt-1", "claim-0", "stale".into()),
+            None,
+            "not the task's claim"
+        );
+        assert_eq!(
+            c.stop_renewing("rt-1", "claim-1", "stale".into()),
+            Some(false),
+            "its run has not started"
+        );
         assert_eq!(
             c.due(t0 + secs(3600)),
             vec![("rt-2".to_string(), "claim-2".to_string())]
@@ -1455,8 +1628,222 @@ mod tests {
         let c = locked(&claims);
         assert!(
             c.held["rt-1"].renew_at.is_none(),
-            "no longer renewed; the run goes on, so it stays held"
+            "no longer renewed; it stays held until its turn comes or its run ends"
         );
+        assert!(
+            c.held["rt-1"].gone.as_deref().is_some_and(|why| why.contains("stale")),
+            "the answer is kept: the task has not started, so it will not be run"
+        );
+    }
+
+    #[test]
+    fn a_task_is_started_only_while_the_control_plane_renews_its_claim() {
+        let secs = Duration::from_secs;
+        let t0 = tokio::time::Instant::now();
+        // `claimed` sets a deadline 60 s from now: `late` is past it.
+        let (ms, late) = (now_ms(), now_ms() + 120_000);
+        let mut c = Claims::default();
+        // Renewed: it starts, and the next renewal is one interval on.
+        c.take_in(&claimed("rt-1", "claim-1", Some(20_000)), t0);
+        assert_eq!(c.claim_to_ask("rt-1"), Ok("claim-1".to_string()));
+        assert!(!c.held["rt-1"].started, "not before the answer");
+        assert_eq!(c.asked("rt-1", "claim-1", Answer::Renewed, t0 + secs(30), ms), Ok(()));
+        assert!(c.held["rt-1"].started);
+        assert_eq!(c.held["rt-1"].renew_at, Some(t0 + secs(30) + renew_every(Some(20_000))));
+        // The control plane's clock decides: renewed, it starts even where this host's clock
+        // is ahead of the deadline.
+        c.take_in(&claimed("rt-2", "claim-2", None), t0);
+        assert_eq!(c.asked("rt-2", "claim-2", Answer::Renewed, t0, late), Ok(()));
+        // Refused: not run, and its claim is let go.
+        c.take_in(&claimed("rt-3", "claim-3", None), t0);
+        assert_eq!(
+            c.asked("rt-3", "claim-3", Answer::Refused("ended".into()), t0, ms),
+            Err("ended".to_string())
+        );
+        assert!(!c.held.contains_key("rt-3"));
+        // The control plane could not be asked: the task runs, as before, unless its deadline
+        // has passed by this host's clock.
+        c.take_in(&claimed("rt-4", "claim-4", None), t0);
+        assert_eq!(c.asked("rt-4", "claim-4", Answer::Unknown, t0, ms), Ok(()));
+        assert!(c.held["rt-4"].started);
+        c.take_in(&claimed("rt-5", "claim-5", None), t0);
+        let why = c.asked("rt-5", "claim-5", Answer::Unknown, t0, late).unwrap_err();
+        assert!(why.contains("deadline has passed"), "{why}");
+        assert!(!c.held.contains_key("rt-5"));
+        // The renewer was refused while the task waited: not asked about again, not run.
+        c.take_in(&claimed("rt-6", "claim-6", None), t0);
+        assert_eq!(c.stop_renewing("rt-6", "claim-6", "HTTP 202 ended".into()), Some(false));
+        let why = c.claim_to_ask("rt-6").unwrap_err();
+        assert!(why.contains("HTTP 202 ended"), "{why}");
+        assert!(!c.held.contains_key("rt-6"));
+        // Not held (let go already): not run.
+        assert!(c.claim_to_ask("rt-6").is_err());
+        assert!(c.asked("rt-6", "claim-6", Answer::Renewed, t0, ms).is_err());
+        // The renewer is refused while the control plane is asked: a refused claim does not
+        // come back, so that answer stands whatever the look's own says.
+        c.take_in(&claimed("rt-7", "claim-7", None), t0);
+        assert_eq!(c.claim_to_ask("rt-7"), Ok("claim-7".to_string()));
+        assert_eq!(
+            c.stop_renewing("rt-7", "claim-7", "HTTP 403 revoked".into()),
+            Some(false)
+        );
+        let why = c.asked("rt-7", "claim-7", Answer::Renewed, t0, ms).unwrap_err();
+        assert!(why.contains("HTTP 403 revoked"), "{why}");
+        assert!(!c.held.contains_key("rt-7"));
+    }
+
+    #[test]
+    fn only_an_answer_about_the_claim_refuses_it() {
+        assert!(refuses_the_claim(202, &json!({"renewed": false, "reason": "stale"})));
+        assert!(refuses_the_claim(202, &json!({"renewed": false, "reason": "ended"})));
+        assert!(refuses_the_claim(404, &json!({"error": "unknown task"})));
+        assert!(refuses_the_claim(
+            403,
+            &json!({"error": "instance is not trusted here"})
+        ));
+        // Not about the claim: the gate's other refusals, a 5xx, the bare 404 of an older
+        // control plane, a 403 that is not the control plane's own, a 2xx that names no refusal.
+        for (status, body) in [
+            (400, json!({"error": "nonce must be 16..=128 characters"})),
+            (401, json!({"error": "ts_ms is outside the allowed clock skew"})),
+            (409, json!({"error": "nonce already used (replay)"})),
+            (429, Value::Null),
+            (503, json!({"error": "replay cache is full; retry shortly"})),
+            (404, Value::Null),
+            (403, Value::Null),
+            (200, json!({})),
+            (202, json!({"renewed": true})),
+        ] {
+            assert!(!refuses_the_claim(status, &body), "{status} {body}");
+        }
+    }
+
+    #[test]
+    fn a_task_handed_over_again_keeps_its_start_and_drops_the_old_claims_refusal() {
+        let t0 = tokio::time::Instant::now();
+        let ms = now_ms();
+        let mut c = Claims::default();
+        c.take_in(&claimed("rt-1", "claim-1", None), t0);
+        // The renewer is refused (the lease lapsed), then the task is handed over again
+        // while it still waits.
+        assert_eq!(c.stop_renewing("rt-1", "claim-1", "stale".into()), Some(false));
+        assert_eq!(c.take_in(&claimed("rt-1", "claim-2", None), t0), Intake::Reclaimed);
+        // What was said about the old claim does not hold for the new one.
+        assert_eq!(c.claim_to_ask("rt-1"), Ok("claim-2".to_string()));
+        // Handed over once more while the control plane is asked about claim-2: the answer
+        // is about an older claim, and the task, live under claim-3, starts without a second
+        // question.
+        c.take_in(&claimed("rt-1", "claim-3", None), t0);
+        assert_eq!(
+            c.asked("rt-1", "claim-2", Answer::Refused("stale".into()), t0, ms),
+            Ok(())
+        );
+        assert!(c.held["rt-1"].started);
+        assert_eq!(c.held["rt-1"].claim_id, "claim-3");
+        // A redelivery after the start does not un-start it: a refused renewal then only
+        // ends the renewals, because the run cannot be stopped.
+        c.take_in(&claimed("rt-1", "claim-4", None), t0);
+        assert_eq!(c.stop_renewing("rt-1", "claim-4", "ended".into()), Some(true));
+        assert!(c.held.contains_key("rt-1"));
+        // The other order: handed over again while the control plane is asked about its old
+        // claim, then the renewer is refused for the NEW claim before the look's answer is
+        // back. That refusal is about the claim the task answers to now: not run.
+        c.take_in(&claimed("rt-2", "claim-1", None), t0);
+        assert_eq!(c.claim_to_ask("rt-2"), Ok("claim-1".to_string()));
+        c.take_in(&claimed("rt-2", "claim-2", None), t0);
+        assert_eq!(c.stop_renewing("rt-2", "claim-2", "HTTP 202 ended".into()), Some(false));
+        let why = c.asked("rt-2", "claim-1", Answer::Renewed, t0, ms).unwrap_err();
+        assert!(why.contains("HTTP 202 ended"), "{why}");
+        assert!(!c.held.contains_key("rt-2"));
+        // A finished task that is handed over again is past its run as well.
+        c.finish("rt-1", json!({"state": "completed"}));
+        assert!(c.release("rt-1", "claim-4"));
+        assert_eq!(c.take_in(&claimed("rt-1", "claim-5", None), t0), Intake::Finished);
+        assert_eq!(c.stop_renewing("rt-1", "claim-5", "ended".into()), Some(true));
+    }
+
+    #[tokio::test]
+    async fn the_control_plane_is_asked_about_a_claim_before_its_task_starts() {
+        let (client, seen) = control_plane(vec![
+            (200, json!({"task_id": "rt-1", "renewed": true, "lease_ms": 20_000})),
+            (202, json!({"task_id": "rt-2", "renewed": false, "reason": "ended"})),
+            (200, json!({"task_id": "rt-3", "renewed": true, "lease_ms": 0})),
+            (403, json!({"error": "instance is not trusted (revoked)"})),
+            (503, json!({"error": "starting"})),
+            (404, Value::Null),
+            (401, json!({"error": "ts_ms is outside the allowed clock skew"})),
+            (404, json!({"error": "unknown task"})),
+        ])
+        .await;
+        let claims = Mutex::new(Claims::default());
+        for n in 1..=9 {
+            let task = claimed(&format!("rt-{n}"), &format!("claim-{n}"), Some(20_000));
+            locked(&claims).take_in(&task, tokio::time::Instant::now());
+        }
+        assert_eq!(may_start(&client, &claims, "rt-1").await, Ok(()));
+        let why = may_start(&client, &claims, "rt-2").await.unwrap_err();
+        assert!(why.contains("ended"), "{why}");
+        let why = may_start(&client, &claims, "rt-3").await.unwrap_err();
+        assert!(why.contains("deadline has passed at the control plane"), "{why}");
+        let why = may_start(&client, &claims, "rt-4").await.unwrap_err();
+        assert!(why.contains("revoked"), "{why}");
+        assert_eq!(
+            may_start(&client, &claims, "rt-5").await,
+            Ok(()),
+            "it could not be asked (503): it runs, as before"
+        );
+        assert_eq!(
+            may_start(&client, &claims, "rt-6").await,
+            Ok(()),
+            "an older control plane without the route: it runs, as before"
+        );
+        assert_eq!(
+            may_start(&client, &claims, "rt-7").await,
+            Ok(()),
+            "a refusal of the gate that is not about the claim (401): it runs, as before"
+        );
+        let why = may_start(&client, &claims, "rt-8").await.unwrap_err();
+        assert!(why.contains("unknown task"), "{why}");
+        // Nobody listens at the control plane's address (port 1, which no test binds): it
+        // runs, as before.
+        let nobody = Client::with_key("http://127.0.0.1:1", "noetl", InstanceKey::generate());
+        assert_eq!(may_start(&nobody, &claims, "rt-9").await, Ok(()));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 8, "one question for each task that could be asked about");
+        assert!(seen.iter().all(|(route, _)| route == "/api/instances/tasks/renew"));
+        assert_eq!(seen[1].1, json!({"task_id": "rt-2", "claim_id": "claim-2"}));
+        let c = locked(&claims);
+        for task_id in ["rt-2", "rt-3", "rt-4", "rt-8"] {
+            assert!(!c.held.contains_key(task_id), "{task_id} is not run and is let go");
+        }
+        for task_id in ["rt-1", "rt-5", "rt-6", "rt-7", "rt-9"] {
+            assert!(c.held[task_id].started, "{task_id} runs");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_about_the_claim_does_not_end_the_renewals() {
+        let (client, seen) = control_plane(vec![
+            (401, json!({"error": "ts_ms is outside the allowed clock skew"})),
+            (200, json!({"task_id": "rt-1", "renewed": true, "lease_ms": 6_000})),
+        ])
+        .await;
+        let claims = Arc::new(Mutex::new(Claims::default()));
+        // A lease of 6 s is renewed every 2 s; a failed renewal is tried again after the floor.
+        assert!(take_in(&client, &claims, &claimed("rt-1", "claim-1", Some(6_000))));
+        let renewer = tokio::spawn(renew_forever(client.clone(), claims.clone()));
+        // The calls come about 2 s and 4 s in; a third would come about 6 s in.
+        tokio::time::sleep(Duration::from_millis(5_000)).await;
+        renewer.abort();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "refused by the gate, then tried again and renewed"
+        );
+        let c = locked(&claims);
+        assert!(c.held["rt-1"].gone.is_none(), "the claim is not called gone");
+        assert!(c.held["rt-1"].renew_at.is_some(), "and is renewed on");
+        assert_eq!(c.held["rt-1"].failed, 0);
     }
 
     #[tokio::test]
