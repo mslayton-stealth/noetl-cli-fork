@@ -6,13 +6,25 @@
 //! behind NAT or a firewall that only allows egress (a laptop, an edge box) takes part fully.
 //!
 //! The server side is noetl/server `src/instances/` (`NOETL_INSTANCE_REGISTRY=true`).
+//!
+//! # A task runs once
+//!
+//! A claim leases a task to this instance for a time the control plane sets. `serve` keeps
+//! every claim it holds ([`Claims`]): the task that runs, the ones waiting behind it, and a
+//! finished one whose result the control plane has not taken yet. It renews their leases
+//! ([`renew_forever`]), so a run longer than the lease is not handed out again; it posts a
+//! result until the control plane takes it ([`deliver`]), so a result is not lost while the
+//! control plane is down; and a task handed over again under a new claim is never run a
+//! second time in this process: the held task answers to the new claim, or the kept outcome
+//! of the finished one is sent again ([`take_in`]).
 
 // The mirror keeps the server's verify path so its tests can check what this side signs.
 #[allow(dead_code)]
 pub mod identity;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -102,6 +114,10 @@ pub enum InstanceCommand {
         /// Ask the server to POST the result here when done (origin must be allowed there)
         #[arg(long)]
         callback_url: Option<String>,
+        /// Seconds the target has to finish, from the submit (the server's default is 15
+        /// minutes and its limit 24 hours). A longer run needs it.
+        #[arg(long, value_name = "SECS")]
+        deadline_secs: Option<u64>,
     },
     /// Register, heartbeat, and run tasks other instances hand to this one
     Serve {
@@ -578,6 +594,262 @@ async fn push_receiver(listener: tokio::net::TcpListener, token: String, tx: tok
     }
 }
 
+/// How often a claim's lease is renewed when the control plane named no lease.
+const RENEW_DEFAULT: Duration = Duration::from_secs(60);
+/// A lease is never renewed more often than this; a failed renewal is tried again after it.
+const RENEW_FLOOR: Duration = Duration::from_secs(2);
+/// How often the renewals that are due are looked for.
+const RENEW_TICK: Duration = Duration::from_millis(500);
+/// The outcomes of this many finished tasks are kept, to answer a redelivery without a run.
+const KEEP_FINISHED: usize = 256;
+/// Seconds between tries to deliver a result the control plane has not taken; the last repeats.
+const DELIVERY_WAITS: [u64; 4] = [2, 5, 10, 15];
+
+/// How often to renew a lease of `lease_ms`: a third of it, so two renewals may fail before
+/// it lapses.
+fn renew_every(lease_ms: Option<u64>) -> Duration {
+    match lease_ms {
+        Some(ms) => Duration::from_millis(ms / 3).max(RENEW_FLOOR),
+        None => RENEW_DEFAULT,
+    }
+}
+
+/// A claim this instance holds: its task runs, waits behind another one, or has finished and
+/// its result is on the way.
+struct Held {
+    claim_id: String,
+    deadline_ms: i64,
+    every: Duration,
+    /// When the next renewal is due. `None`: no longer renewed (the control plane said the
+    /// claim is gone).
+    renew_at: Option<tokio::time::Instant>,
+    /// Renewals that failed in a row.
+    failed: u32,
+}
+
+/// What a task the control plane handed over is to this process.
+#[derive(Debug, PartialEq, Eq)]
+enum Intake {
+    /// New: run it.
+    Run,
+    /// Held already (it runs, waits, or its result is on the way). This is a redelivery under
+    /// a new claim, which the held task answers to from now on. Not run again.
+    Reclaimed,
+    /// Finished already. Its kept outcome goes out again under the new claim. Not run again.
+    Finished,
+}
+
+/// The claims this instance holds, and the outcomes of the tasks it finished last. In memory:
+/// a restarted instance has forgotten both.
+#[derive(Default)]
+struct Claims {
+    held: HashMap<String, Held>,
+    /// By task id: the result body without its ids (`state`, and `result` or `error`).
+    finished: HashMap<String, Value>,
+    finished_order: VecDeque<String>,
+}
+
+impl Claims {
+    fn take_in(&mut self, task: &Value, now: tokio::time::Instant) -> Intake {
+        let task_id = task["task_id"].as_str().unwrap_or_default();
+        let every = renew_every(task["lease_ms"].as_u64());
+        let held = Held {
+            claim_id: task["claim_id"].as_str().unwrap_or_default().to_string(),
+            deadline_ms: task["deadline_ms"].as_i64().unwrap_or(i64::MAX),
+            every,
+            renew_at: Some(now + every),
+            failed: 0,
+        };
+        if self.held.insert(task_id.to_string(), held).is_some() {
+            Intake::Reclaimed
+        } else if self.finished.contains_key(task_id) {
+            Intake::Finished
+        } else {
+            Intake::Run
+        }
+    }
+
+    /// The `(task_id, claim_id)` of every claim whose renewal is due, each put one interval on.
+    fn due(&mut self, now: tokio::time::Instant) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (task_id, h) in self.held.iter_mut() {
+            if h.renew_at.is_some_and(|at| at <= now) {
+                h.renew_at = Some(now + h.every);
+                out.push((task_id.clone(), h.claim_id.clone()));
+            }
+        }
+        out
+    }
+
+    /// The held claim `claim_id` of `task_id`; `None` when the task is no longer held or
+    /// answers to a newer claim.
+    fn current(&mut self, task_id: &str, claim_id: &str) -> Option<&mut Held> {
+        self.held.get_mut(task_id).filter(|h| h.claim_id == claim_id)
+    }
+
+    /// A renewal landed. Returns how many had failed in a row before it.
+    fn renewed(&mut self, task_id: &str, claim_id: &str) -> u32 {
+        self.current(task_id, claim_id)
+            .map(|h| std::mem::take(&mut h.failed))
+            .unwrap_or(0)
+    }
+
+    /// A renewal did not reach the control plane: try again soon. Returns how many have
+    /// failed in a row (0: the claim is not held any more).
+    fn renewal_failed(&mut self, task_id: &str, claim_id: &str, now: tokio::time::Instant) -> u32 {
+        self.current(task_id, claim_id).map_or(0, |h| {
+            h.renew_at = Some(now + RENEW_FLOOR);
+            h.failed += 1;
+            h.failed
+        })
+    }
+
+    /// The control plane said the claim is gone: stop renewing it. False when the task is no
+    /// longer held or answers to a newer claim (then there is nothing to stop).
+    fn stop_renewing(&mut self, task_id: &str, claim_id: &str) -> bool {
+        self.current(task_id, claim_id).map(|h| h.renew_at = None).is_some()
+    }
+
+    /// A run ended: keep its outcome, and forget the oldest past [`KEEP_FINISHED`].
+    fn finish(&mut self, task_id: &str, outcome: Value) {
+        if self.finished.insert(task_id.to_string(), outcome).is_none() {
+            self.finished_order.push_back(task_id.to_string());
+        }
+        while self.finished_order.len() > KEEP_FINISHED {
+            if let Some(old) = self.finished_order.pop_front() {
+                self.finished.remove(&old);
+            }
+        }
+    }
+
+    /// What to post for a finished task that is still held: `(claim_id, deadline_ms, outcome)`.
+    fn to_deliver(&self, task_id: &str) -> Option<(String, i64, Value)> {
+        let h = self.held.get(task_id)?;
+        Some((h.claim_id.clone(), h.deadline_ms, self.finished.get(task_id)?.clone()))
+    }
+
+    /// The control plane answered a result posted under `claim_id` for good: let the claim
+    /// go. False (and the task stays held) when it was handed over again meanwhile, so the
+    /// result is still owed under the newer claim.
+    fn release(&mut self, task_id: &str, claim_id: &str) -> bool {
+        if self.held.get(task_id).is_some_and(|h| h.claim_id != claim_id) {
+            return false;
+        }
+        self.held.remove(task_id);
+        true
+    }
+}
+
+fn locked(claims: &Mutex<Claims>) -> MutexGuard<'_, Claims> {
+    claims.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Take in a task the control plane handed over, pulled or pushed. True: it is new to this
+/// process and goes to the run loop. False: this process holds it already or has finished it
+/// (a redelivery under a new claim, after a lease lapsed or the control plane lost a result);
+/// it is never run a second time here.
+fn take_in(client: &Arc<Client>, claims: &Arc<Mutex<Claims>>, task: &Value) -> bool {
+    let task_id = task["task_id"].as_str().unwrap_or_default();
+    let intake = locked(claims).take_in(task, tokio::time::Instant::now());
+    match intake {
+        Intake::Run => true,
+        Intake::Reclaimed => {
+            eprintln!("task {task_id:?} redelivered while it is held here: not run again, its result will quote the new claim");
+            false
+        }
+        Intake::Finished => {
+            eprintln!("task {task_id:?} redelivered: result sent again, not run again");
+            let (client, claims, task_id) = (client.clone(), claims.clone(), task_id.to_string());
+            tokio::spawn(async move { deliver(&client, &claims, &task_id).await });
+            false
+        }
+    }
+}
+
+/// Renew the lease of every claim this instance holds, each at a third of the lease the
+/// control plane named. A run cannot be stopped from here (`run_task` is synchronous), so a
+/// claim the control plane calls gone is only logged and no longer renewed. Returns when the
+/// control plane has no renewal route (an older server): leases then lapse as they did.
+async fn renew_forever(client: Arc<Client>, claims: Arc<Mutex<Claims>>) {
+    loop {
+        tokio::time::sleep(RENEW_TICK).await;
+        let due = locked(&claims).due(tokio::time::Instant::now());
+        for (task_id, claim_id) in due {
+            let body = json!({"task_id": task_id, "claim_id": claim_id});
+            match client.call("/api/instances/tasks/renew", "task.renew", body).await {
+                Ok((s, v)) if (200..300).contains(&s) && v["renewed"] == true => {
+                    let failed = locked(&claims).renewed(&task_id, &claim_id);
+                    if failed > 0 {
+                        eprintln!("task {task_id:?} lease renewed again ({failed} renewals in a row had failed)");
+                    }
+                }
+                Ok((404, v)) if v["error"].is_null() => {
+                    eprintln!("the control plane has no lease renewal (an older server): leases are not renewed");
+                    return;
+                }
+                Ok((s, v)) if s < 500 => {
+                    if locked(&claims).stop_renewing(&task_id, &claim_id) {
+                        eprintln!("task {task_id:?} lease not renewed: HTTP {s} {v}; this claim is gone and is no longer renewed (a run in progress cannot be stopped)");
+                    }
+                }
+                failed => {
+                    let why = match failed {
+                        Ok((s, v)) => format!("HTTP {s} {v}"),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    let now = tokio::time::Instant::now();
+                    if locked(&claims).renewal_failed(&task_id, &claim_id, now) == 1 {
+                        eprintln!("task {task_id:?} lease renewal failed: {why}; retrying");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Post a finished task's kept outcome until the control plane takes it (2xx), refuses it for
+/// good (4xx) or the task's deadline has passed: no connection, a timeout and a 5xx are tried
+/// again after [`DELIVERY_WAITS`]. The claim stays held, and so renewed, until then. Every
+/// try quotes the task's current claim, so a redelivery that arrives meanwhile is answered
+/// with this outcome instead of a second run.
+async fn deliver(client: &Client, claims: &Mutex<Claims>, task_id: &str) {
+    let mut tries = 0;
+    loop {
+        let Some((claim_id, deadline_ms, mut body)) = locked(claims).to_deliver(task_id) else {
+            return;
+        };
+        body["task_id"] = json!(task_id);
+        body["claim_id"] = json!(claim_id);
+        let why = match client.call("/api/instances/tasks/result", "task.result", body).await {
+            Ok((s, v)) if s < 500 => {
+                if (200..300).contains(&s) {
+                    eprintln!("task {task_id:?} reported: {v}");
+                } else {
+                    eprintln!("task {task_id:?} result refused: HTTP {s} {v}");
+                }
+                if locked(claims).release(task_id, &claim_id) {
+                    return;
+                }
+                // Handed over again while this was on the way: the result is owed under
+                // the newer claim.
+                tries = 0;
+                continue;
+            }
+            Ok((s, v)) => format!("HTTP {s} {v}"),
+            Err(e) => format!("{e:#}"),
+        };
+        if now_ms() >= deadline_ms {
+            eprintln!("task {task_id:?} result not delivered before the task's deadline: {why}; giving up");
+            locked(claims).held.remove(task_id);
+            return;
+        }
+        let wait = DELIVERY_WAITS[tries.min(DELIVERY_WAITS.len() - 1)];
+        eprintln!("task {task_id:?} result not delivered: {why}; trying again in {wait} s");
+        tries += 1;
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+}
+
 async fn heartbeat_forever(client: std::sync::Arc<Client>, caps: Value, mut every: u64) {
     loop {
         tokio::time::sleep(Duration::from_secs(every.max(1))).await;
@@ -625,6 +897,7 @@ pub async fn run(cmd: InstanceCommand) -> Result<()> {
             payload,
             wait,
             callback_url,
+            deadline_secs,
         } => {
             let client = Client::new(&conn)?;
             let payload: Value = serde_json::from_str(&payload).context("--payload is not JSON")?;
@@ -646,6 +919,9 @@ pub async fn run(cmd: InstanceCommand) -> Result<()> {
             let mut body = json!({"target": target, "playbook": pb, "payload": payload});
             if let Some(u) = callback_url {
                 body["callback_url"] = json!(u);
+            }
+            if let Some(secs) = deadline_secs {
+                body["deadline_ms"] = json!(secs.saturating_mul(1000));
             }
             let sub = client.ok("/api/instances/tasks/submit", "task.submit", body).await?;
             if wait == 0 {
@@ -727,6 +1003,7 @@ pub async fn run(cmd: InstanceCommand) -> Result<()> {
                 r["control_plane"]
             );
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(64);
+            let claims = Arc::new(Mutex::new(Claims::default()));
             let mut push = None;
             if let Some(l) = listener {
                 match r["push_token"].as_str() {
@@ -736,16 +1013,27 @@ pub async fn run(cmd: InstanceCommand) -> Result<()> {
                             push_listen.as_deref().unwrap_or(""),
                             push_endpoint.as_deref().unwrap_or("")
                         );
-                        push = Some(tokio::spawn(push_receiver(l, tok.to_string(), tx.clone())));
+                        // Pushed tasks are taken in like pulled ones before they join the line.
+                        let (pushed_tx, mut pushed) = tokio::sync::mpsc::channel::<Value>(64);
+                        push = Some(tokio::spawn(push_receiver(l, tok.to_string(), pushed_tx)));
+                        let (client, claims, tx) = (client.clone(), claims.clone(), tx.clone());
+                        tokio::spawn(async move {
+                            while let Some(t) = pushed.recv().await {
+                                if take_in(&client, &claims, &t) && tx.send(t).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
                     }
                     None => eprintln!("the control plane issued no push token (push is off there); pulling only"),
                 }
             }
             let every = r["heartbeat_secs"].as_u64().unwrap_or(60);
             let hb = tokio::spawn(heartbeat_forever(client.clone(), body, every));
+            let renewer = tokio::spawn(renew_forever(client.clone(), claims.clone()));
             // The inbox is always polled: push is an accelerator, never the only path.
             let poller = {
-                let (client, tx) = (client.clone(), tx.clone());
+                let (client, claims, tx) = (client.clone(), claims.clone(), tx.clone());
                 tokio::spawn(async move {
                     loop {
                         match client
@@ -754,7 +1042,7 @@ pub async fn run(cmd: InstanceCommand) -> Result<()> {
                         {
                             Ok(v) => {
                                 for t in v["tasks"].as_array().cloned().unwrap_or_default() {
-                                    if tx.send(t).await.is_err() {
+                                    if take_in(&client, &claims, &t) && tx.send(t).await.is_err() {
                                         return;
                                     }
                                 }
@@ -781,22 +1069,15 @@ pub async fn run(cmd: InstanceCommand) -> Result<()> {
                     eprintln!("task {task_id} from {}: {}", task["from"], task["playbook"]["path"]);
                     let (dir, offer, t) = (playbook_dir.clone(), caps.offer.clone(), task.clone());
                     let outcome = tokio::task::block_in_place(|| run_task(&t, &dir, &offer));
-                    let mut body = json!({"task_id": task_id, "claim_id": task["claim_id"]});
-                    match outcome {
-                        Ok(v) => {
-                            body["state"] = json!("completed");
-                            body["result"] = v;
-                        }
-                        Err(e) => {
-                            body["state"] = json!("failed");
-                            body["error"] = json!(e);
-                        }
-                    }
-                    match client.call("/api/instances/tasks/result", "task.result", body).await {
-                        Ok((s, v)) if (200..300).contains(&s) => eprintln!("task {task_id} reported: {v}"),
-                        Ok((s, v)) => eprintln!("task {task_id} result refused: HTTP {s} {v}"),
-                        Err(e) => eprintln!("task {task_id} result not delivered: {e:#}"),
-                    }
+                    let body = match outcome {
+                        Ok(v) => json!({"state": "completed", "result": v}),
+                        Err(e) => json!({"state": "failed", "error": e}),
+                    };
+                    // Kept before the first try to deliver it, so a redelivery from here on
+                    // is answered with this outcome.
+                    let task_id = task_id.as_str().unwrap_or_default();
+                    locked(&claims).finish(task_id, body);
+                    deliver(&client, &claims, task_id).await;
                     handled += 1;
                 }
             };
@@ -805,6 +1086,7 @@ pub async fn run(cmd: InstanceCommand) -> Result<()> {
                 p.abort();
             }
             hb.abort();
+            renewer.abort();
             let _ = client.call("/api/instances/deregister", "deregister", json!({})).await;
             return result;
         }
@@ -951,6 +1233,242 @@ mod tests {
         let mut bad = caps;
         bad.runtime_kind = "server".into();
         assert!(bad.body().is_err());
+    }
+
+    fn claimed(task_id: &str, claim_id: &str, lease_ms: Option<u64>) -> Value {
+        let mut t = json!({"task_id": task_id, "claim_id": claim_id, "deadline_ms": now_ms() + 60_000});
+        if let Some(ms) = lease_ms {
+            t["lease_ms"] = json!(ms);
+        }
+        t
+    }
+
+    #[test]
+    fn a_lease_is_renewed_at_a_third_of_its_length_and_no_faster_than_the_floor() {
+        assert_eq!(renew_every(Some(300_000)), Duration::from_secs(100));
+        assert_eq!(renew_every(Some(20_000)), Duration::from_millis(6_666));
+        assert_eq!(renew_every(Some(3_000)), RENEW_FLOOR);
+        assert_eq!(
+            renew_every(None),
+            RENEW_DEFAULT,
+            "an older control plane names no lease"
+        );
+
+        let secs = Duration::from_secs;
+        let t0 = tokio::time::Instant::now();
+        let first = vec![("rt-1".to_string(), "claim-1".to_string())];
+        let mut c = Claims::default();
+        assert_eq!(c.take_in(&claimed("rt-1", "claim-1", Some(30_000)), t0), Intake::Run);
+        assert_eq!(c.take_in(&claimed("rt-2", "claim-2", None), t0), Intake::Run);
+        assert!(c.due(t0 + secs(9)).is_empty());
+        assert_eq!(c.due(t0 + secs(10)), first);
+        assert!(c.due(t0 + secs(19)).is_empty(), "put one interval on");
+        // A renewal that did not get through is tried again after the floor.
+        assert_eq!(c.renewal_failed("rt-1", "claim-1", t0 + secs(20)), 1);
+        assert_eq!(c.due(t0 + secs(22)), first);
+        assert_eq!((c.renewed("rt-1", "claim-1"), c.renewed("rt-1", "claim-1")), (1, 0));
+        // A claim the control plane calls gone is no longer renewed; its task stays held.
+        assert!(!c.stop_renewing("rt-1", "claim-0"), "not the task's claim");
+        assert!(c.stop_renewing("rt-1", "claim-1"));
+        assert_eq!(
+            c.due(t0 + secs(3600)),
+            vec![("rt-2".to_string(), "claim-2".to_string())]
+        );
+        assert!(c.held.contains_key("rt-1"));
+    }
+
+    #[test]
+    fn a_task_handed_over_again_is_never_run_a_second_time() {
+        let t0 = tokio::time::Instant::now();
+        let outcome = json!({"state": "completed", "result": 1});
+        let mut c = Claims::default();
+        assert_eq!(c.take_in(&claimed("rt-1", "claim-1", Some(20_000)), t0), Intake::Run);
+        // Redelivered while it runs or waits: the held task answers to the new claim.
+        assert_eq!(
+            c.take_in(&claimed("rt-1", "claim-2", Some(20_000)), t0),
+            Intake::Reclaimed
+        );
+        assert!(c.to_deliver("rt-1").is_none(), "nothing to deliver before the run ends");
+        c.finish("rt-1", outcome.clone());
+        let (claim_id, _, body) = c.to_deliver("rt-1").unwrap();
+        assert_eq!((claim_id.as_str(), &body), ("claim-2", &outcome));
+        // Redelivered while the result is on the way: it is owed under the newest claim.
+        assert_eq!(c.take_in(&claimed("rt-1", "claim-3", None), t0), Intake::Reclaimed);
+        assert!(
+            !c.release("rt-1", "claim-2"),
+            "an answer to claim-2 does not settle claim-3"
+        );
+        assert_eq!(c.to_deliver("rt-1").unwrap().0, "claim-3");
+        assert!(c.release("rt-1", "claim-3"));
+        assert!(c.to_deliver("rt-1").is_none());
+        // Redelivered after the result went out: the kept outcome goes out again.
+        assert_eq!(c.take_in(&claimed("rt-1", "claim-4", None), t0), Intake::Finished);
+        assert_eq!(
+            c.to_deliver("rt-1").unwrap(),
+            ("claim-4".to_string(), c.held["rt-1"].deadline_ms, outcome)
+        );
+        assert!(c.release("rt-1", "claim-4"));
+        // Only the last KEEP_FINISHED outcomes are kept: an older task would run again.
+        for i in 0..KEEP_FINISHED {
+            c.finish(&format!("rt-later-{i}"), json!({"state": "completed"}));
+        }
+        assert_eq!(c.finished.len(), KEEP_FINISHED);
+        assert_eq!(c.take_in(&claimed("rt-1", "claim-5", None), t0), Intake::Run);
+    }
+
+    type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// A stand-in control plane: answers each POST with the next `(status, body)` of the
+    /// script (the last one repeats) and keeps `(route, signed body)` of every request.
+    async fn control_plane(script: Vec<(u16, Value)>) -> (Arc<Client>, Seen) {
+        let seen = Seen::default();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let (kept, script) = (seen.clone(), Arc::new(script));
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |uri: axum::http::Uri, axum::Json(env): axum::Json<Value>| {
+                let (kept, script) = (kept.clone(), script.clone());
+                async move {
+                    let signed: Value = serde_json::from_str(env["payload"].as_str().unwrap()).unwrap();
+                    let mut kept = kept.lock().unwrap();
+                    let (status, body) = script[kept.len().min(script.len() - 1)].clone();
+                    kept.push((uri.path().to_string(), signed["body"].clone()));
+                    (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(body))
+                }
+            },
+        ));
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (Arc::new(Client::with_key(&url, "noetl", InstanceKey::generate())), seen)
+    }
+
+    fn hold_finished(claims: &Mutex<Claims>, task: &Value, outcome: Value) {
+        let mut c = locked(claims);
+        c.take_in(task, tokio::time::Instant::now());
+        c.finish(task["task_id"].as_str().unwrap(), outcome);
+    }
+
+    #[tokio::test]
+    async fn a_result_is_posted_until_the_control_plane_takes_it() {
+        let (client, seen) = control_plane(vec![
+            (503, json!({"error": "starting"})),
+            (200, json!({"task_id": "rt-1", "recorded": true})),
+        ])
+        .await;
+        let claims = Mutex::new(Claims::default());
+        hold_finished(
+            &claims,
+            &claimed("rt-1", "claim-1", None),
+            json!({"state": "completed", "result": {"n": 1}}),
+        );
+        deliver(&client, &claims, "rt-1").await;
+        let want = (
+            "/api/instances/tasks/result".to_string(),
+            json!({"task_id": "rt-1", "claim_id": "claim-1", "state": "completed", "result": {"n": 1}}),
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![want.clone(), want],
+            "not taken (503), then taken"
+        );
+        assert!(locked(&claims).held.is_empty(), "delivered: the claim is let go");
+    }
+
+    #[tokio::test]
+    async fn a_result_is_given_up_when_it_is_refused_for_good_or_the_deadline_has_passed() {
+        let (client, seen) = control_plane(vec![(404, json!({"error": "unknown task"}))]).await;
+        let claims = Mutex::new(Claims::default());
+        hold_finished(
+            &claims,
+            &claimed("rt-1", "claim-1", None),
+            json!({"state": "completed"}),
+        );
+        deliver(&client, &claims, "rt-1").await;
+        assert_eq!(seen.lock().unwrap().len(), 1, "a 4xx is not tried again");
+        assert!(locked(&claims).held.is_empty());
+
+        let (client, seen) = control_plane(vec![(503, json!({"error": "down"}))]).await;
+        let mut late = claimed("rt-2", "claim-2", None);
+        late["deadline_ms"] = json!(now_ms() - 1);
+        hold_finished(&claims, &late, json!({"state": "completed"}));
+        deliver(&client, &claims, "rt-2").await;
+        assert_eq!(seen.lock().unwrap().len(), 1, "past the deadline it is not tried again");
+        assert!(locked(&claims).held.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_handed_over_again_gets_its_kept_outcome_under_the_new_claim() {
+        let (client, seen) = control_plane(vec![
+            (202, json!({"task_id": "rt-1", "recorded": false, "reason": "stale"})),
+            (200, json!({"task_id": "rt-1", "recorded": true})),
+        ])
+        .await;
+        let claims = Arc::new(Mutex::new(Claims::default()));
+        assert!(
+            take_in(&client, &claims, &claimed("rt-1", "claim-1", None)),
+            "new: it runs"
+        );
+        locked(&claims).finish("rt-1", json!({"state": "failed", "error": "boom"}));
+        // The lease lapsed during the run: the result is answered stale, and the task comes back.
+        deliver(&client, &claims, "rt-1").await;
+        assert!(
+            !take_in(&client, &claims, &claimed("rt-1", "claim-2", None)),
+            "not run again"
+        );
+        for _ in 0..200 {
+            if seen.lock().unwrap().len() == 2 && locked(&claims).held.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].1["claim_id"], "claim-1");
+        assert_eq!(
+            seen[1].1,
+            json!({"task_id": "rt-1", "claim_id": "claim-2", "state": "failed", "error": "boom"})
+        );
+        assert!(locked(&claims).held.is_empty());
+    }
+
+    #[tokio::test]
+    async fn held_claims_are_renewed_until_the_control_plane_calls_them_gone() {
+        let (client, seen) = control_plane(vec![
+            (200, json!({"task_id": "rt-1", "renewed": true, "lease_ms": 6_000})),
+            (202, json!({"task_id": "rt-1", "renewed": false, "reason": "stale"})),
+        ])
+        .await;
+        let claims = Arc::new(Mutex::new(Claims::default()));
+        // A lease of 6 s is renewed every 2 s.
+        assert!(take_in(&client, &claims, &claimed("rt-1", "claim-1", Some(6_000))));
+        let renewer = tokio::spawn(renew_forever(client.clone(), claims.clone()));
+        tokio::time::sleep(Duration::from_millis(7_200)).await;
+        renewer.abort();
+        let want = (
+            "/api/instances/tasks/renew".to_string(),
+            json!({"task_id": "rt-1", "claim_id": "claim-1"}),
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![want.clone(), want],
+            "renewed, then called stale"
+        );
+        let c = locked(&claims);
+        assert!(
+            c.held["rt-1"].renew_at.is_none(),
+            "no longer renewed; the run goes on, so it stays held"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_control_plane_without_the_route_ends_the_renewals() {
+        let (client, seen) = control_plane(vec![(404, Value::Null)]).await;
+        let claims = Arc::new(Mutex::new(Claims::default()));
+        assert!(take_in(&client, &claims, &claimed("rt-1", "claim-1", Some(6_000))));
+        assert!(take_in(&client, &claims, &claimed("rt-2", "claim-2", Some(6_000))));
+        tokio::time::timeout(Duration::from_secs(10), renew_forever(client.clone(), claims.clone()))
+            .await
+            .expect("it returns at the first 404 with no error body");
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     pub(crate) const HELLO: &str = r#"
