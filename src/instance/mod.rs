@@ -1614,7 +1614,15 @@ mod tests {
         // A lease of 6 s is renewed every 2 s.
         assert!(take_in(&client, &claims, &claimed("rt-1", "claim-1", Some(6_000))));
         let renewer = tokio::spawn(renew_forever(client.clone(), claims.clone()));
-        tokio::time::sleep(Duration::from_millis(7_200)).await;
+        // The calls come about 2 s and 4 s in. However slow the host is, wait until the second
+        // answer is taken in; a third call would come 2 s after it, so wait that out as well.
+        for _ in 0..3_000 {
+            if seen.lock().unwrap().len() >= 2 && locked(&claims).held["rt-1"].gone.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2_700)).await;
         renewer.abort();
         let want = (
             "/api/instances/tasks/renew".to_string(),
@@ -1832,8 +1840,14 @@ mod tests {
         // A lease of 6 s is renewed every 2 s; a failed renewal is tried again after the floor.
         assert!(take_in(&client, &claims, &claimed("rt-1", "claim-1", Some(6_000))));
         let renewer = tokio::spawn(renew_forever(client.clone(), claims.clone()));
-        // The calls come about 2 s and 4 s in; a third would come about 6 s in.
-        tokio::time::sleep(Duration::from_millis(5_000)).await;
+        // The calls come about 2 s and 4 s in; a third would come about 6 s in. However slow
+        // the host is, stop as soon as the second answer is taken in.
+        for _ in 0..3_000 {
+            if seen.lock().unwrap().len() >= 2 && locked(&claims).held["rt-1"].failed == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         renewer.abort();
         assert_eq!(
             seen.lock().unwrap().len(),
